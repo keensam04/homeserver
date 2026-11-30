@@ -1,6 +1,35 @@
-# Zero-to-Production Homelab Rebuild Runbook
+# Homeserver — Zero-to-Production Homelab Runbook
 
-Complete end-to-end runbook—starting from flashing the Debian 13 (Trixie) USB drive on your Dell Latitude E6400 through every system tweak, static LAN IP and DNS configuration, Avahi `.local` subdomain publishing, Docker container, Tailscale HTTPS proxy, LAN file share, Cloud Run ML proxy, and post-deploy setting.
+Complete end-to-end architecture and rebuild runbook for a headless **Debian 13 (Trixie)** server running on a **Dell Latitude E6400** (Core 2 Duo, 3 GB RAM) with an external **WD Elements USB 2.0 HDD** (`/mnt/wd_photos`), **Rootless Docker**, **Tailscale Split DNS**, **Caddy** reverse proxy, **Immich** (with private **Google Cloud Run** ML offloading), and **Home Assistant** system monitoring.
+
+---
+
+## Repository Structure (`~/homelab`)
+
+This repository tracks all infrastructure-as-code, reverse-proxy rules, custom ML proxy code, host collector scripts, and Home Assistant configuration while excluding secrets and live container data via `.gitignore`:
+
+```text
+~/homelab/
+├── README.md                                  # This operational & rebuild runbook
+├── docker-compose.yml                         # Master stack (Home Assistant, Immich, Valkey, Postgres, Caddy, gcp-ml-proxy)
+├── Caddyfile                                  # Reverse proxy routes (HTTPS on Tailscale, HTTP on LAN) + 600s streaming timeouts
+├── .env.example                               # Sanitized environment variable template (copy to .env)
+├── .gitignore                                 # Excludes .env, key.json, secrets.yaml, DBs, runtime volumes & .txt metrics
+├── backup_to_wd.sh                            # Nightly PostgreSQL dump & 7-day retention script (2:30 AM IST)
+├── gcp-ml-proxy/
+│   └── proxy.py                               # Lightweight OIDC token-injecting proxy for private Cloud Run ML
+└── homeassistant/
+    ├── collect_metrics.sh                     # 1-minute host collector (CPU temp, battery %, AC status, time remaining)
+    └── config/
+        ├── configuration.yaml                 # Home Assistant config, command_line sensors & Immich REST uptime sensor
+        └── media/
+            ├── azan.mp3                       # Daytime Azan audio for Google Cast playback
+            └── azan_fajr.mp3                  # Fajr Azan audio for Google Cast playback
+```
+
+*(Note: `~/homelab/.env`, `~/homelab/gcp-ml-proxy/key.json`, `~/homelab/homeassistant/config/secrets.yaml`, live databases, and ephemeral `*.txt` metric files are intentionally excluded from Git.)*
+
+---
 
 ## Phase 0: Debian 13 (Trixie) Headless Server Installation
 
@@ -10,10 +39,10 @@ Complete end-to-end runbook—starting from flashing the Debian 13 (Trixie) USB 
 2. **Boot & Run Text Installer:**
    * Boot the Dell Latitude E6400 from USB (`F12` at the Dell logo) and choose **Install** (non-graphical text installer).
    * **Hostname:** `homeserver` | **Domain name:** *(leave blank)*
-   * **Root password:** *(leave blank)* — leaving the root password blank automatically configures your regular user account with `sudo` privileges.
-   * **User account:** Create your user (`keensam04`).
-   * **Partitioning:** Choose **Guided - use entire disk -> All files in one partition** (keep default swap; we will add 50% compressed ZRAM on top).
-   * **Archive Mirror:** Select **India -> deb.debian.org** (if a mirror fails or times out, press `Esc` / **Go Back** to **Choose a mirror of the Debian archive** and switch mirrors).
+   * **Root password:** *(leave blank — automatically grants your regular user `sudo` privileges)*
+   * **User account:** `keensam04`
+   * **Partitioning:** **Guided - use entire disk -> All files in one partition** (keep default swap; 50% compressed ZRAM is added in Phase 1).
+   * **Archive Mirror:** **India -> deb.debian.org** (if a mirror times out, press `Esc` / **Go Back** and pick another mirror).
 
 3. **Software Selection (`tasksel`) — Crucial for Low RAM:**
    * Uncheck **Debian desktop environment** and **GNOME** (keeps idle RAM under ~250 MB).
@@ -22,9 +51,11 @@ Complete end-to-end runbook—starting from flashing the Debian 13 (Trixie) USB 
      * `[*]` **standard system utilities**
 
 4. **Finish & Log In via SSH:**
-   * Remove the USB drive, reboot, check the IP on screen (or router), and connect from your main computer: `ssh keensam04@<SERVER_IP>`.
+   * Remove USB, reboot, and connect over SSH: `ssh keensam04@<SERVER_IP>`.
 
-## Phase 1: System Hardening, Headless Laptop, Static IP & Memory Tuning (3GB RAM)
+---
+
+## Phase 1: System Hardening, Headless Laptop, Static IP & Memory Tuning (3 GB RAM)
 
 ### A. Hostname, Local mDNS (`.local`) & Essential Tools
 
@@ -32,7 +63,7 @@ Complete end-to-end runbook—starting from flashing the Debian 13 (Trixie) USB 
 
 ```bash
 sudo hostnamectl set-hostname homeserver
-sudo apt update && sudo apt install -y openssh-server avahi-daemon avahi-utils curl ca-certificates gnupg
+sudo apt update && sudo apt install -y openssh-server avahi-daemon avahi-utils curl ca-certificates gnupg ntfs-3g exfatprogs rsync
 sudo systemctl enable --now ssh avahi-daemon
 ```
 
@@ -94,10 +125,9 @@ sudo sysctl --system
 
 ### E. Static LAN IP, DNS Resolution & Wi-Fi Power-Saving Fix
 
-Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a permanent IPv4 LAN address (`192.168.88.200`) on your server to stream local media (`azan.mp3` and TTS) reliably. Because switching to a static interface disables DHCP updates to `/etc/resolv.conf`, configure static nameservers explicitly.
+Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a permanent IPv4 LAN address (`192.168.88.200`) to stream local media (`azan.mp3` and TTS) reliably. Because static interfaces disable DHCP updates to `/etc/resolv.conf`, configure static nameservers explicitly.
 
-1. **Configure `/etc/resolv.conf` for outbound DNS resolution:**
-
+1. **Configure `/etc/resolv.conf`:**
    ```bash
    cat <<EOF | sudo tee /etc/resolv.conf
    nameserver 1.1.1.1
@@ -107,20 +137,14 @@ Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a
    ```
 
 2. **Back up and configure `/etc/network/interfaces`:**
-
    ```bash
    sudo cp /etc/network/interfaces /etc/network/interfaces.bak
    cat <<EOF | sudo tee /etc/network/interfaces
-   # This file describes the network interfaces available on your system
-   # and how to activate them. For more information, see interfaces(5).
-
    source /etc/network/interfaces.d/*
 
-   # The loopback network interface
    auto lo
    iface lo inet loopback
 
-   # The primary network interface
    auto wlp12s0
    iface wlp12s0 inet static
    	address 192.168.88.200/24
@@ -132,10 +156,7 @@ Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a
    EOF
    ```
 
-   *(Replace `YOUR_WIFI_PASSWORD` with your actual Wi-Fi passphrase, and adjust `wlp12s0` / subnet if hardware changes.)*
-
 3. **Publish `.local` Subdomain A Records via Avahi (`avahi-publish`):**
-
    ```bash
    cat <<EOF | sudo tee /etc/systemd/system/avahi-files-alias.service
    [Unit]
@@ -157,12 +178,38 @@ Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a
    ```
 
 4. **Reboot and verify static IP, DNS & mDNS resolution:**
-
    ```bash
    sudo reboot
    # After reconnecting via ssh keensam04@192.168.88.200:
    ip -br a && ping -c 2 deb.debian.org && avahi-resolve -n files.homeserver.local immich.homeserver.local homeassist.homeserver.local
    ```
+
+### F. External WD Elements USB Drive Auto-Mount & Unified File Root
+
+*(The Dell Latitude E6400 uses USB 2.0 `480M` controllers; keep Immich's PostgreSQL database on the internal SSD for speed and stability while storing Immich's uploaded media library on `/mnt/wd_photos`.)*
+
+1. **Identify UUID and filesystem:** `lsblk -f`
+2. **Create mount directories and add `/etc/fstab` entries (`nofail` + unified `files_root` bind mounts):**
+   ```bash
+   sudo mkdir -p /mnt/wd_photos
+   mkdir -p ~/homelab/files_root/wd_drive
+
+   # Replace <YOUR_UUID> and <FSTYPE> (e.g., ntfs-3g or ext4) from lsblk -f
+   echo 'UUID=<YOUR_UUID> /mnt/wd_photos <FSTYPE> defaults,uid=1000,gid=1000,umask=002,nofail,x-systemd.device-timeout=5 0 2' | sudo tee -a /etc/fstab
+   echo '/mnt/wd_photos /home/keensam04/homelab/files_root/wd_drive none bind,nofail 0 0' | sudo tee -a /etc/fstab
+
+   sudo systemctl daemon-reload && sudo mount -a
+   df -h /mnt/wd_photos
+   ```
+3. **Prepare Immich library directories and `.immich` marker files:**
+   ```bash
+   mkdir -p /mnt/wd_photos/immich_library/{upload,library,thumbs,encoded-video,profile,backups}
+   touch /mnt/wd_photos/immich_library/.immich
+   touch /mnt/wd_photos/immich_library/{upload,library,thumbs,encoded-video,profile,backups}/.immich
+   find /mnt/wd_photos/immich_library -maxdepth 2 -name ".immich"
+   ```
+
+---
 
 ## Phase 2: Rootless Docker & Tailscale Split DNS
 
@@ -198,221 +245,111 @@ sudo systemctl restart dnsmasq
 
 *(In the Tailscale DNS Console, add `${TS_IP}` as a **Custom Nameserver** with **Restrict to domain** set to `tailscale`.)*
 
-## Phase 3: Google Cloud Run ML Proxy (Offloads Immich AI to GCP)
+---
 
-### A. Install `gcloud` CLI & Cloud Run Proxy
+## Phase 3: Private Google Cloud Run ML Proxy (`gcp-ml-proxy`)
+
+Heavy ML workloads (Smart Search `ViT-B-32`, Facial Recognition `buffalo_l`, and `PP-OCRv5`) are offloaded from the Core 2 Duo to a private Google Cloud Run service (`https://immich-ml-322344819122.us-west1.run.app`) with **Require authentication** enforced.
+
+* **GCP IAM Setup:**
+  * Dedicated least-privilege service account: `immich-ml-invoker` (zero project-wide roles).
+  * Scoped permission: `roles/run.invoker` (`Cloud Run Invoker`) bound strictly to the `immich-ml` Cloud Run service in `us-west1`.
+  * Service account JSON key saved locally at `~/homelab/gcp-ml-proxy/key.json` (`chmod 600`, excluded from Git).
+* **Containerized Auth Sidecar (`gcp_ml_proxy`):**
+  * Runs `~/homelab/gcp-ml-proxy/proxy.py` on the `homelab_default` Docker bridge network on port `3003` (replaces the earlier host-level `immich-ml-proxy.service` systemd tunnel).
+  * Fetches and caches Google Cloud OIDC identity tokens via `google-auth` and injects `Authorization: Bearer <token>` on every request to Cloud Run.
+* **Verify ML Sidecar Health:**
+  ```bash
+  docker exec immich_server curl -s http://gcp-ml-proxy:3003/ping && echo ""
+  # Expected output: pong
+  ```
+
+---
+
+## Phase 4: Clone Repository, Deploy Stack & Configure Scheduled Cron Jobs
+
+### A. Clone Repo & Initialize Secrets
 
 ```bash
-HOST="packages.cloud.google.com"
-curl -fsSL "https://${HOST}/apt/doc/apt-key.gpg" | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloud.google.gpg
-echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://${HOST}/apt cloud-sdk main" | sudo tee /etc/apt/sources.list.d/google-cloud-sdk.list
-sudo apt update && sudo apt install -y google-cloud-cli google-cloud-cli-cloud-run-proxy socat
+git clone git@github.com:<YOUR_GITHUB_USERNAME>/homeserver.git ~/homelab
+cd ~/homelab
+mkdir -p immich/postgres caddy/data caddy/config files_root/wd_drive
 
-gcloud auth login --no-launch-browser
-gcloud config set project keensam04-immich
+# Create live .env from template and set DB_PASSWORD
+cp .env.example .env
+nano .env
+
+# Place your GCP service account key (chmod 600) and Home Assistant secrets.yaml
+chmod 600 gcp-ml-proxy/key.json
 ```
 
-### B. Persistent Tunnel (`172.17.0.1:3003` -> Cloud Run `us-west1`)
+### B. Caddy Reverse Proxy & Streaming Timeouts (`Caddyfile`)
+
+* Enforces **HTTPS-only** (`tls internal`) on Tailscale (`https://immich.homeserver.tailscale`, `https://homeassist.homeserver.tailscale`, `https://files.homeserver.tailscale`) with permanent HTTP-to-HTTPS redirects.
+* Serves LAN endpoints over **HTTP** (`http://immich.homeserver.local`, `http://homeassist.homeserver.local`, `http://files.homeserver.local`, `http://192.168.88.200`).
+* Configures `flush_interval -1` and `600s` read/write/header timeouts on Immich reverse proxy blocks so large iPhone video uploads over USB 2.0 (`/mnt/wd_photos`) and `/api/sync/stream` SSE connections never hit Caddy's default 60s cutoff (`504`/`502` or `NSURLErrorDomain -1001`).
+* **Reload Caddy after edits:**
+  ```bash
+  docker exec caddy caddy reload --config /etc/caddy/Caddyfile
+  ```
+
+### C. Start All Services
 
 ```bash
-cat <<EOF | sudo tee /etc/systemd/system/immich-ml-proxy.service
-[Unit]
-Description=Cloud Run Proxy for Immich ML
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=$USER
-ExecStart=/bin/sh -c '/usr/bin/socat TCP-LISTEN:3003,bind=172.17.0.1,fork,reuseaddr TCP:127.0.0.1:3003 & exec /usr/bin/gcloud run services proxy immich-ml --project=keensam04-immich --region=us-west1 --port=3003'
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now immich-ml-proxy
-```
-
-## Phase 4: Deploy Home Assistant, Immich, Caddy & LAN File Share (`~/homelab`)
-
-### A. Create Directories, `.env` & `Caddyfile`
-
-This Caddy configuration enforces **HTTPS-only** (`tls internal`) on your Tailscale interface (`100.115.171.93`) with automatic HTTP-to-HTTPS redirects, while serving all three `.local` services over plain **HTTP** on port `80` of your LAN IP (`192.168.88.200`):
-
-* `http://files.homeserver.local` (or `http://192.168.88.200`) — browsable file server for `~/homelab/share` (with forced download for `.crt` files)
-* `http://immich.homeserver.local` — local Immich web UI
-* `http://homeassist.homeserver.local` — local Home Assistant web UI
-
-```bash
-mkdir -p ~/homelab/{homeassistant/config/media,immich/library,immich/postgres,caddy/data,caddy/config,share}
-
-cat <<EOF > ~/homelab/.env
-UPLOAD_LOCATION=./immich/library
-DB_DATA_LOCATION=./immich/postgres
-TZ=Asia/Kolkata
-IMMICH_VERSION=release
-DB_PASSWORD=REPLACE_WITH_ALPHANUMERIC_PASSWORD
-DB_USERNAME=postgres
-DB_DATABASE_NAME=immich
-EOF
-
-TS_IP=$(tailscale ip -4)
-LAN_IP="192.168.88.200"
-DOMAIN="homeserver.tailscale"
-HA_SUB="homeassist"
-IMMICH_SUB="immich"
-
-cat <<EOF > ~/homelab/Caddyfile
-# ==========================================
-# Tailscale VPN (${TS_IP}) — HTTPS ONLY
-# ==========================================
-http://${IMMICH_SUB}.${DOMAIN}, http://${HA_SUB}.${DOMAIN} {
-    bind ${TS_IP}
-    redir https://{host}{uri} permanent
-}
-
-https://${IMMICH_SUB}.${DOMAIN} {
-    bind ${TS_IP}
-    tls internal
-    reverse_proxy 127.0.0.1:2283
-}
-
-https://${HA_SUB}.${DOMAIN} {
-    bind ${TS_IP}
-    tls internal
-    reverse_proxy 127.0.0.1:8123
-}
-
-# ==========================================
-# Local Network (${LAN_IP}) — HTTP ONLY
-# ==========================================
-http://files.homeserver.local, http://${LAN_IP} {
-    bind ${LAN_IP}
-    root * /srv/share
-    header *.crt Content-Disposition "attachment"
-    file_server browse
-}
-
-http://immich.homeserver.local {
-    bind ${LAN_IP}
-    reverse_proxy 127.0.0.1:2283
-}
-
-http://homeassist.homeserver.local {
-    bind ${LAN_IP}
-    reverse_proxy 127.0.0.1:8123
-}
-EOF
-```
-
-### B. Master `~/homelab/docker-compose.yml`
-
-```bash
-cat <<EOF > ~/homelab/docker-compose.yml
-services:
-  homeassistant:
-    container_name: homeassistant
-    image: ghcr.io/home-assistant/home-assistant:stable
-    volumes:
-      - ./homeassistant/config:/config
-      - ./homeassistant/config/media:/media
-      - /etc/localtime:/etc/localtime:ro
-    restart: unless-stopped
-    network_mode: host
-    mem_limit: 1200m
-
-  immich-server:
-    container_name: immich_server
-    image: ghcr.io/immich-app/immich-server:\${IMMICH_VERSION:-release}
-    volumes:
-      - \${UPLOAD_LOCATION}:/data
-      - /etc/localtime:/etc/localtime:ro
-    env_file:
-      - .env
-    ports:
-      - "2283:2283"
-    extra_hosts:
-      - "host.docker.internal:172.17.0.1"
-    depends_on:
-      - redis
-      - database
-    restart: unless-stopped
-    mem_limit: 900m
-
-  redis:
-    container_name: immich_redis
-    image: docker.io/valkey/valkey:9-alpine
-    restart: unless-stopped
-    mem_limit: 100m
-
-  database:
-    container_name: immich_postgres
-    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
-    environment:
-      POSTGRES_PASSWORD: \${DB_PASSWORD}
-      POSTGRES_USER: \${DB_USERNAME}
-      POSTGRES_DB: \${DB_DATABASE_NAME}
-      POSTGRES_INITDB_ARGS: '--data-checksums'
-    volumes:
-      - \${DB_DATA_LOCATION}:/var/lib/postgresql/data
-    shm_size: 128mb
-    restart: unless-stopped
-    mem_limit: 450m
-
-  caddy:
-    container_name: caddy
-    image: caddy:alpine
-    restart: unless-stopped
-    network_mode: host
-    mem_limit: 64m
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./caddy/data:/data
-      - ./caddy/config:/config
-      - ./share:/srv/share:ro
-EOF
-
 cd ~/homelab && docker compose up -d
 ```
 
-### C. Export & Install Caddy Root CA Certificate on VPN Clients
+### D. Automated Cron Jobs (`crontab -e`)
 
-Copy Caddy's internal root certificate into `~/homelab/share/` so any phone, tablet, or laptop on your home Wi-Fi can download it from `http://files.homeserver.local/` (or `http://192.168.88.200/`) and trust your Tailscale HTTPS endpoints (`https://immich.homeserver.tailscale` and `https://homeassist.homeserver.tailscale`):
+Two scheduled host cron jobs handle nightly backups and 1-minute hardware telemetry for Home Assistant:
 
-```bash
-docker cp caddy:/data/caddy/pki/authorities/local/root.crt ~/homelab/share/caddy-root.crt
+```cron
+# 1. Nightly PostgreSQL dump to WD Elements external drive at 2:30 AM IST (retains last 7 days)
+30 2 * * * /home/keensam04/homelab/backup_to_wd.sh
+
+# 2. 1-minute hardware & battery collector for Home Assistant command_line sensors
+* * * * * /home/keensam04/homelab/homeassistant/collect_metrics.sh
 ```
 
-* **Install on Android (Phones & Tablets):**
-  1. Download `caddy-root.crt` from `http://192.168.88.200/caddy-root.crt` (if Chrome previews the text, tap the **three-dot menu (`⋮`) -> Download (`↓`)**, and rename in the **Files** app to remove `.txt` if appended).
-  2. Go to **Settings > Security & privacy > More security & privacy > Encryption & credentials > Install a certificate > CA certificate** (or search **CA certificate** in Settings) and select `caddy-root.crt`.
-* **Install on iOS / iPadOS:**
-  1. Download `caddy-root.crt` from `http://files.homeserver.local/caddy-root.crt` using **Safari** (if downloaded in Chrome, open it from the **Files** app) and tap **Allow** to download the profile.
-  2. Install the profile under **Settings > Profile Downloaded** (or **General > VPN & Device Management**).
-  3. Enable full trust under **Settings > General > About > Certificate Trust Settings** by toggling **ON** **Caddy Local Authority**.
-* **Install on Windows / macOS:**
-  * Download `caddy-root.crt` and add it to **Trusted Root Certification Authorities** (Windows) or **System Keychain > Always Trust** (macOS).
+* **`backup_to_wd.sh`:** Verifies `/mnt/wd_photos` is mounted (`mountpoint -q`), dumps `immich_postgres` via `pg_dumpall` into `/mnt/wd_photos/homelab_backup/db/immich_db_YYYY-MM-DD.sql.gz`, and prunes snapshots older than 7 days.
+* **`homeassistant/collect_metrics.sh`:** Reads `coretemp` CPU temperature, `BAT0/capacity`, `AC/online`, and computes remaining battery charge/discharge time (`Xh YYm left`, `Xh YYm to full`, or `On AC Power`), writing ephemeral `.txt` files into `~/homelab/homeassistant/config/`.
+
+### E. Export & Install Caddy Root CA Certificate on VPN Clients
+
+To trust `*.homeserver.tailscale` HTTPS endpoints without browser or iOS Immich app certificate errors:
+
+```bash
+mkdir -p ~/homelab/files_root/certs
+docker cp caddy:/data/caddy/pki/authorities/local/root.crt ~/homelab/files_root/certs/caddy-root.crt
+```
+
+* **Android:** Download `caddy-root.crt` from `http://192.168.88.200/certs/caddy-root.crt` (ensure no `.txt` extension is appended), then install under **Settings > Security & privacy > More security & privacy > Encryption & credentials > Install a certificate > CA certificate**.
+* **iOS / iPadOS:** Download `caddy-root.crt` in **Safari** from `http://files.homeserver.local/certs/caddy-root.crt`, install under **Settings > General > VPN & Device Management**, and enable full trust under **Settings > General > About > Certificate Trust Settings**.
+* **Windows / macOS:** Import `caddy-root.crt` into **Trusted Root Certification Authorities** (Windows) or **System Keychain > Always Trust** (macOS).
+
+---
 
 ## Phase 5: Post-Deploy App Configuration
 
 ### 1. Home Assistant (`https://homeassist.homeserver.tailscale` or `http://homeassist.homeserver.local`)
 
-* **Pin Local Network URL & Reverse Proxy Settings:**
-  * Go to **Settings > System > Network > Home Assistant URL**, toggle **Automatic** to **OFF** under **Local network**, enter `http://192.168.88.200:8123` (keep the raw IP rather than `.local` so Google Home speakers can stream media), and click **Save**.
-  * Under **Settings > System > Network > HTTP server > Reverse proxy**, enable **Trust X-Forwarded-For** and ensure `127.0.0.1/32` and `::1/128` are listed under **Trusted proxies**.
-* **Local Media & Google Cast (`hall_speaker`):**
-  * Place `azan.mp3` and `azan_fajr.mp3` in `~/homelab/homeassistant/config/media/` (`chmod 644`).
-  * Add **Google Cast** (`hall_speaker`). If mDNS discovery inside Rootless Docker ever drops the speaker, click **Configure** (gear icon) on the Google Cast integration and enter `hall_speaker`'s LAN IP in **Known hosts**.
-* **Automations (Include `id:` fields to enable execution traces):**
-  * Add **Islamic Prayer Times** (Muslim World League or Karachi, School: Shafi) and import the **5-Time Daily Azan** YAML (`0.5` volume at Fajr, `1.0` daytime).
-  * Enable the **Last notification** sensor in the Home Assistant Android Companion App (allowlisting `Neotrack`) and import the **Neotrack School Bus Announcement** automation.
+* **Network & Reverse Proxy Settings:**
+  * Under **Settings > System > Network > Home Assistant URL**, disable **Automatic** for **Local network** and set `http://192.168.88.200:8123` (raw IP required so Google Home speakers can stream local audio).
+  * Under **Settings > System > Network > HTTP server > Reverse proxy**, enable **Trust X-Forwarded-For** with `127.0.0.1/32` and `::1/128` as **Trusted proxies**.
+* **System Health & Battery Runtime Monitoring (`System` Dashboard):**
+  * `command_line` sensors in `configuration.yaml` read `/config/cpu_temp.txt`, `/config/battery_pct.txt`, `/config/ac_online.txt`, and `/config/battery_time.txt` (`sensor.server_battery_time_remaining`).
+  * `/mnt/wd_photos` is mounted read-only (`/mnt/wd_photos:ro`) for System Monitor disk usage tracking.
+  * Native `rest` binary sensor (`binary_sensor.immich_service_status`) polls `http://127.0.0.1:2283/api/server/ping` (replacing Uptime Kuma to conserve RAM).
+* **Local Media, Google Cast & Automations:**
+  * `azan.mp3` and `azan_fajr.mp3` are tracked in `~/homelab/homeassistant/config/media/` (`chmod 644`).
+  * Configure **Google Cast** (`hall_speaker`), **Islamic Prayer Times** (5-Time Daily Azan YAML), and the **Last notification** sensor (`Neotrack` school bus announcement).
 * **Bluetooth:**
   * Ignore the built-in LITE-ON Bluetooth integration (incompatible with Rootless Docker D-Bus and lacks BLE).
 
 ### 2. Immich (`https://immich.homeserver.tailscale` or `http://immich.homeserver.local`)
 
-* Set **Administration -> Settings -> Machine Learning Settings -> URL** to `http://172.17.0.1:3003`.
-* Set **Video Transcoding** to **Disabled** and job concurrency to `1`.
+* **Machine Learning Endpoint:** Set **Administration > Settings > Machine Learning Settings > URL** to `http://gcp-ml-proxy:3003`.
+* **Job Concurrency & Transcoding:** Set concurrency to **`1`** across all background queues (**Thumbnail Generation**, **Metadata Extraction**, **Smart Search**, **Facial Recognition**, **Video Transcoding**) under **Administration > Settings > Job Settings** to avoid Core 2 Duo / USB 2.0 I/O contention.
+* **iOS Mobile App Routing & Sync Recovery:**
+  * Enable **Automatic URL Switching** (`http://immich.homeserver.local` on home Wi-Fi, `https://immich.homeserver.tailscale` externally) and confirm iOS **Local Network** permission is granted for Immich.
+  * If mobile sync stalls (`Sync failed` / `NSURLErrorDomain -1001`): open **Profile > App Settings > Reset SQLite Database**, force-close the app, reopen, re-select backup albums, and run initial catch-up sync in the foreground.
