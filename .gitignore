@@ -1,0 +1,25 @@
+# Secrets & credentials
+.env
+*.pem
+*.key
+gcp-ml-proxy/key.json
+homeassistant/secrets.yaml
+
+# Large container data volumes & local shares
+caddy/
+files_root/
+immich/postgres/
+
+# Runtime state, databases & logs
+*.db
+*.db-shm
+*.db-wal
+*.log
+__pycache__/
+
+# Exclude everything in homeassistant/config except configuration.yaml and media/
+homeassistant/config/*
+!homeassistant/config/configuration.yaml
+!homeassistant/config/media/
+!homeassistant/config/media/**
+

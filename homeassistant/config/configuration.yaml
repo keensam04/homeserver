@@ -1,0 +1,39 @@
+
+# Loads default set of integrations. Do not remove.
+default_config:
+
+# Load frontend themes from the themes folder
+frontend:
+  themes: !include_dir_merge_named themes
+
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+
+command_line:
+  - sensor:
+      name: "Server CPU Temperature"
+      command: "cat /config/cpu_temp.txt"
+      unit_of_measurement: "°C"
+      device_class: temperature
+      value_template: "{{ (value | float / 1000) | round(1) }}"
+      scan_interval: 60
+  - sensor:
+      name: "Server Battery Level"
+      command: "cat /config/battery_pct.txt"
+      unit_of_measurement: "%"
+      device_class: battery
+      scan_interval: 60
+  - binary_sensor:
+      name: "Server AC Power"
+      command: "cat /config/ac_online.txt"
+      device_class: plug
+      payload_on: "1"
+      payload_off: "0"
+      scan_interval: 60
+  - sensor:
+      name: "Server Battery Time Remaining"
+      unique_id: server_battery_time_remaining
+      command: "cat /config/battery_time.txt"
+      icon: mdi:battery-clock-outline
+      scan_interval: 60

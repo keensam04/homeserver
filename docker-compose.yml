@@ -1,0 +1,76 @@
+services:
+  homeassistant:
+    container_name: homeassistant
+    image: ghcr.io/home-assistant/home-assistant:stable
+    volumes:
+      - ./homeassistant/config:/config
+      - ./homeassistant/config/media:/media
+      - /etc/localtime:/etc/localtime:ro
+      - /mnt/wd_photos:/mnt/wd_photos:ro
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 1200m
+
+  immich-server:
+    container_name: immich_server
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
+    volumes:
+      - ${UPLOAD_LOCATION}:/data
+      - /etc/localtime:/etc/localtime:ro
+    env_file:
+      - .env
+    ports:
+      - "2283:2283"
+    extra_hosts:
+      - "host.docker.internal:172.17.0.1"
+    depends_on:
+      - redis
+      - database
+    restart: unless-stopped
+    mem_limit: 900m
+
+  redis:
+    container_name: immich_redis
+    image: docker.io/valkey/valkey:9-alpine
+    restart: unless-stopped
+    mem_limit: 100m
+
+  database:
+    container_name: immich_postgres
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_DB: ${DB_DATABASE_NAME}
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+    volumes:
+      - ${DB_DATA_LOCATION}:/var/lib/postgresql/data
+    shm_size: 128mb
+    restart: unless-stopped
+    mem_limit: 450m
+
+  caddy:
+    container_name: caddy
+    image: caddy:alpine
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_BIND_SERVICE
+    mem_limit: 64m
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config
+      - ./files_root:/srv/files:ro
+
+  gcp-ml-proxy:
+    image: python:3.12-slim
+    container_name: gcp_ml_proxy
+    restart: unless-stopped
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /app/key.json
+      TARGET_URL: https://immich-ml-322344819122.us-west1.run.app
+    volumes:
+      - ./gcp-ml-proxy:/app:ro
+    command: >
+      sh -c "pip install --no-cache-dir -q google-auth requests && python /app/proxy.py"

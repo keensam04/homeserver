@@ -1,0 +1,59 @@
+# ==========================================
+# Tailscale VPN (100.115.171.93) — HTTPS ONLY
+# ==========================================
+http://immich.homeserver.tailscale, http://homeassist.homeserver.tailscale, http://files.homeserver.tailscale {
+    bind 100.115.171.93
+    redir https://{host}{uri} permanent
+}
+
+https://immich.homeserver.tailscale {
+    bind 100.115.171.93
+    tls internal
+    reverse_proxy 127.0.0.1:2283 {
+        flush_interval -1
+        transport http {
+            read_timeout 600s
+            write_timeout 600s
+            response_header_timeout 600s
+        }
+    }
+}
+
+https://homeassist.homeserver.tailscale {
+    bind 100.115.171.93
+    tls internal
+    reverse_proxy 127.0.0.1:8123
+}
+
+https://files.homeserver.tailscale {
+    bind 100.115.171.93
+    tls internal
+    root * /srv/files
+    file_server browse
+}
+
+# ==========================================
+# Local Network (192.168.88.200) — HTTP ONLY
+# ==========================================
+http://files.homeserver.local, http://192.168.88.200 {
+    bind 192.168.88.200
+    root * /srv/files
+    file_server browse
+}
+
+http://immich.homeserver.local {
+    bind 192.168.88.200
+    reverse_proxy 127.0.0.1:2283 {
+        flush_interval -1
+        transport http {
+            read_timeout 600s
+            write_timeout 600s
+            response_header_timeout 600s
+        }
+    }
+}
+
+http://homeassist.homeserver.local {
+    bind 192.168.88.200
+    reverse_proxy 127.0.0.1:8123
+}
