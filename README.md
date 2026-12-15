@@ -1,6 +1,6 @@
 # Homeserver — Zero-to-Production Homelab Runbook
 
-Complete end-to-end architecture and rebuild runbook for a headless **Debian 13 (Trixie)** server running on a **Dell Latitude E6400** (Core 2 Duo, 3 GB RAM) with an external **WD Elements USB 2.0 HDD** (`/mnt/wd_photos`), **Rootless Docker**, **Tailscale Split DNS**, **Caddy** reverse proxy, **Immich** (with private **Google Cloud Run** ML offloading), and **Home Assistant** system monitoring.
+Complete end-to-end architecture and rebuild runbook for a headless **Debian 13 (Trixie)** server running on a **Dell Latitude E6400** (Core 2 Duo, 3 GB RAM) with an external **WD Elements** HDD (`ext4`, label `Elements`, mounted at `/mnt/wd_photos` — often via a **CALANDIS ExpressCard → USB 3.0** adapter on top of the laptop’s native USB 2.0), **Rootless Docker**, **Tailscale Split DNS**, **Caddy** reverse proxy (`./files_root` → `/srv/files`), **Immich** (library on the WD drive; private **Google Cloud Run** ML via Compose sidecar `gcp_ml_proxy`), and **Home Assistant** system monitoring.
 
 ---
 
@@ -16,6 +16,8 @@ This repository tracks all infrastructure-as-code, reverse-proxy rules, custom M
 ├── .env.example                               # Sanitized environment variable template (copy to .env)
 ├── .gitignore                                 # Excludes .env, key.json, secrets.yaml, DBs, runtime volumes & .txt metrics
 ├── backup_to_wd.sh                            # Nightly PostgreSQL dump & 7-day retention script (2:30 AM IST)
+├── immich/
+│   └── immich-config.json                     # Exported Immich admin settings (ML URL, jobs, ffmpeg, etc.)
 ├── gcp-ml-proxy/
 │   └── proxy.py                               # Lightweight OIDC token-injecting proxy for private Cloud Run ML
 └── homeassistant/
@@ -63,8 +65,13 @@ This repository tracks all infrastructure-as-code, reverse-proxy rules, custom M
 
 ```bash
 sudo hostnamectl set-hostname homeserver
-sudo apt update && sudo apt install -y openssh-server avahi-daemon avahi-utils curl ca-certificates gnupg ntfs-3g exfatprogs rsync
+# Also set 127.0.1.1 homeserver in /etc/hosts if the installer left a different name.
+sudo apt update && sudo apt install -y openssh-server avahi-daemon avahi-utils curl ca-certificates gnupg \
+  rsync lm-sensors acpi
 sudo systemctl enable --now ssh avahi-daemon
+# CPU temp for Home Assistant collect_metrics.sh:
+grep -qxF coretemp /etc/modules || echo coretemp | sudo tee -a /etc/modules
+sudo modprobe coretemp
 ```
 
 ### B. Prevent Lid-Close & Idle Sleep
@@ -184,29 +191,40 @@ Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a
    ip -br a && ping -c 2 deb.debian.org && avahi-resolve -n files.homeserver.local immich.homeserver.local homeassist.homeserver.local
    ```
 
-### F. External WD Elements USB Drive Auto-Mount & Unified File Root
+### F. External WD Elements Drive Auto-Mount & Unified File Root
 
-*(The Dell Latitude E6400 uses USB 2.0 `480M` controllers; keep Immich's PostgreSQL database on the internal SSD for speed and stability while storing Immich's uploaded media library on `/mnt/wd_photos`.)*
+*(Keep Immich PostgreSQL on the internal SSD; store the Immich media library on `/mnt/wd_photos`. Live disk is **ext4** label `Elements`, UUID `19035f49-c068-4b26-b4c3-ed81bc35a535`. Prefer UUID in fstab — `/dev/sdc1` vs `/dev/sdb1` can change after ExpressCard/USB re-plug. Raise `x-systemd.device-timeout` if the adapter enumerates slowly; `nofail` keeps boot going if the drive is missing.)*
 
-1. **Identify UUID and filesystem:** `lsblk -f`
-2. **Create mount directories and add `/etc/fstab` entries (`nofail` + unified `files_root` bind mounts):**
+1. **Identify the disk:** `lsusb`, `lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINT,TRAN,MODEL`
+2. **Create mount points and `/etc/fstab` (ext4 + bind into `files_root` for Caddy `/wd_drive/`):**
    ```bash
-   sudo mkdir -p /mnt/wd_photos
-   mkdir -p ~/homelab/files_root/wd_drive
+   sudo mkdir -p /mnt/wd_photos /home/keensam04/homelab/files_root/wd_drive /home/keensam04/homelab/files_root/certs
 
-   # Replace <YOUR_UUID> and <FSTYPE> (e.g., ntfs-3g or ext4) from lsblk -f
-   echo 'UUID=<YOUR_UUID> /mnt/wd_photos <FSTYPE> defaults,uid=1000,gid=1000,umask=002,nofail,x-systemd.device-timeout=5 0 2' | sudo tee -a /etc/fstab
-   echo '/mnt/wd_photos /home/keensam04/homelab/files_root/wd_drive none bind,nofail 0 0' | sudo tee -a /etc/fstab
-
-   sudo systemctl daemon-reload && sudo mount -a
-   df -h /mnt/wd_photos
+   # Live values — confirm with: sudo blkid /dev/sdX1
+   UUID=19035f49-c068-4b26-b4c3-ed81bc35a535  /mnt/wd_photos  ext4  defaults,noatime,commit=60,nofail,x-systemd.device-timeout=30  0  2
+   /mnt/wd_photos  /home/keensam04/homelab/files_root/wd_drive  none  bind,nofail  0  0
    ```
-3. **Prepare Immich library directories and `.immich` marker files:**
+   Append those two lines to `/etc/fstab` (via `sudo tee -a` or editor), then:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo mount /mnt/wd_photos
+   sudo mount /home/keensam04/homelab/files_root/wd_drive
+   # Avoid `mount -a` while debugging a flaky USB/ExpressCard disk — a hung mount can stick in D-state.
+   sudo chown -R keensam04:keensam04 /mnt/wd_photos
+   findmnt /mnt/wd_photos /home/keensam04/homelab/files_root/wd_drive
+   df -hT /mnt/wd_photos
+   ```
+3. **Prepare Immich library dirs and `.immich` markers** (also set `UPLOAD_LOCATION=/mnt/wd_photos/immich_library` in `.env` — see [`.env.example`](.env.example)):
    ```bash
    mkdir -p /mnt/wd_photos/immich_library/{upload,library,thumbs,encoded-video,profile,backups}
+   mkdir -p /mnt/wd_photos/homelab_backup/db
    touch /mnt/wd_photos/immich_library/.immich
    touch /mnt/wd_photos/immich_library/{upload,library,thumbs,encoded-video,profile,backups}/.immich
    find /mnt/wd_photos/immich_library -maxdepth 2 -name ".immich"
+   ```
+4. **After any remount / ExpressCard re-seat**, recreate containers that bind the WD path so they do not keep a stale mount (Caddy 500 `readdirent ... input/output error` is the usual symptom):
+   ```bash
+   cd ~/homelab && docker compose up -d --force-recreate caddy immich-server
    ```
 
 ---
@@ -215,11 +233,18 @@ Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a
 
 ### A. Install Docker Engine (Rootless Mode)
 
+Use the official convenience script (`https://get.docker.com`). Do **not** leave a system-wide `docker.service` enabled for day-to-day use — this host runs **rootless** Docker under user `keensam04`.
+
 ```bash
 curl -fsSL https://get.docker.com | sudo sh
 sudo apt install -y uidmap
 dockerd-rootless-setuptool.sh install
-loginctl enable-linger $USER
+
+# Persist user services across logout/reboot (required for rootless dockerd + Compose stack)
+loginctl show-user keensam04 | grep Linger   # expect Linger=no before first enable
+sudo loginctl enable-linger keensam04
+loginctl show-user keensam04 | grep Linger   # expect Linger=yes (survives reboot)
+systemctl --user is-enabled docker.service   # expect enabled
 ```
 
 ### B. Install Tailscale & Wildcard Split DNS (`*.homeserver.tailscale`)
@@ -251,18 +276,28 @@ sudo systemctl restart dnsmasq
 
 Heavy ML workloads (Smart Search `ViT-B-32`, Facial Recognition `buffalo_l`, and `PP-OCRv5`) are offloaded from the Core 2 Duo to a private Google Cloud Run service (`https://immich-ml-322344819122.us-west1.run.app`) with **Require authentication** enforced.
 
+Path: `immich_server` → `http://gcp_ml_proxy:3003` (Compose/container DNS on `homelab_default`; service name `gcp-ml-proxy` also resolves) → IAM sidecar [`gcp-ml-proxy/proxy.py`](gcp-ml-proxy/proxy.py) → Cloud Run. **Do not** use `http://172.17.0.1:3003` (that was the old host tunnel).
+
 * **GCP IAM Setup:**
   * Dedicated least-privilege service account: `immich-ml-invoker` (zero project-wide roles).
   * Scoped permission: `roles/run.invoker` (`Cloud Run Invoker`) bound strictly to the `immich-ml` Cloud Run service in `us-west1`.
-  * Service account JSON key saved locally at `~/homelab/gcp-ml-proxy/key.json` (`chmod 600`, excluded from Git).
-* **Containerized Auth Sidecar (`gcp_ml_proxy`):**
-  * Runs `~/homelab/gcp-ml-proxy/proxy.py` on the `homelab_default` Docker bridge network on port `3003` (replaces the earlier host-level `immich-ml-proxy.service` systemd tunnel).
-  * Fetches and caches Google Cloud OIDC identity tokens via `google-auth` and injects `Authorization: Bearer <token>` on every request to Cloud Run.
-* **Verify ML Sidecar Health:**
+  * Service account JSON key at `~/homelab/gcp-ml-proxy/key.json` (`chmod 600`, gitignored).
+* **Containerized Auth Sidecar** (see [`docker-compose.yml`](docker-compose.yml) service `gcp-ml-proxy`, container name `gcp_ml_proxy`):
+  * Listens on `:3003` **inside** the container only (no host port publish).
+  * Fetches/caches Google Cloud OIDC ID tokens via `google-auth` and injects `Authorization: Bearer <token>` toward Cloud Run.
+* **Migrate off the obsolete host systemd proxy** (if an older rebuild left it behind):
   ```bash
-  docker exec immich_server curl -s http://gcp-ml-proxy:3003/ping && echo ""
-  # Expected output: pong
+  sudo systemctl stop immich-ml-proxy.service 2>/dev/null || true
+  sudo systemctl disable immich-ml-proxy.service 2>/dev/null || true
+  sudo rm -f /etc/systemd/system/immich-ml-proxy.service
+  sudo systemctl daemon-reload
+  sudo systemctl reset-failed
   ```
+* **Verify ML Sidecar Health** (from Immich’s network namespace):
+  ```bash
+  docker exec immich_server curl -sS -w '\nHTTP %{http_code}\n' http://gcp_ml_proxy:3003/ping
+  # Expected: pong  /  HTTP 200
+```
 
 ---
 
@@ -270,24 +305,37 @@ Heavy ML workloads (Smart Search `ViT-B-32`, Facial Recognition `buffalo_l`, and
 
 ### A. Clone Repo & Initialize Secrets
 
-```bash
-git clone git@github.com:<YOUR_GITHUB_USERNAME>/homeserver.git ~/homelab
-cd ~/homelab
-mkdir -p immich/postgres caddy/data caddy/config files_root/wd_drive
+This repo **is** `~/homelab` on the server (configs are edited/tested there, then committed). On a fresh rebuild:
 
-# Create live .env from template and set DB_PASSWORD
+```bash
+git clone git@github.com:keensam04/homeserver.git ~/homelab
+cd ~/homelab
+mkdir -p immich/postgres caddy/data caddy/config files_root/{wd_drive,certs}
+
+# Create live .env from template — set a strong DB_PASSWORD (never commit .env)
 cp .env.example .env
 nano .env
+# Confirm UPLOAD_LOCATION=/mnt/wd_photos/immich_library and DB_DATA_LOCATION=./immich/postgres
 
-# Place your GCP service account key (chmod 600) and Home Assistant secrets.yaml
+# Place GCP invoker key (see Phase 3) and optional Home Assistant secrets.yaml
 chmod 600 gcp-ml-proxy/key.json
 ```
+
+Checked-in stack sources (do not paste large copies into this runbook — edit the files):
+
+* [`docker-compose.yml`](docker-compose.yml) — HA, Immich, Valkey, Postgres, Caddy, `gcp-ml-proxy`
+* [`Caddyfile`](Caddyfile) — Tailscale HTTPS + LAN HTTP; root `/srv/files` ← `./files_root`
+* [`immich/immich-config.json`](immich/immich-config.json) — exported Immich admin settings for rebuilds
+* [`gcp-ml-proxy/proxy.py`](gcp-ml-proxy/proxy.py) — Cloud Run IAM proxy
+* [`backup_to_wd.sh`](backup_to_wd.sh), [`homeassistant/collect_metrics.sh`](homeassistant/collect_metrics.sh), [`homeassistant/config/configuration.yaml`](homeassistant/config/configuration.yaml)
 
 ### B. Caddy Reverse Proxy & Streaming Timeouts (`Caddyfile`)
 
 * Enforces **HTTPS-only** (`tls internal`) on Tailscale (`https://immich.homeserver.tailscale`, `https://homeassist.homeserver.tailscale`, `https://files.homeserver.tailscale`) with permanent HTTP-to-HTTPS redirects.
 * Serves LAN endpoints over **HTTP** (`http://immich.homeserver.local`, `http://homeassist.homeserver.local`, `http://files.homeserver.local`, `http://192.168.88.200`).
-* Configures `flush_interval -1` and `600s` read/write/header timeouts on Immich reverse proxy blocks so large iPhone video uploads over USB 2.0 (`/mnt/wd_photos`) and `/api/sync/stream` SSE connections never hit Caddy's default 60s cutoff (`504`/`502` or `NSURLErrorDomain -1001`).
+* File browser root is **`/srv/files`** (Compose bind of `./files_root`), so `http://files.homeserver.local/wd_drive/` is the WD bind mount and `.../certs/caddy-root.crt` is the internal CA.
+* Configures `flush_interval -1` and `600s` read/write/header timeouts on Immich reverse proxy blocks so large uploads to `/mnt/wd_photos` and `/api/sync/stream` SSE never hit Caddy’s default 60s cutoff (`504`/`502` or `NSURLErrorDomain -1001`).
+* Rootless Caddy needs `net.ipv4.ip_unprivileged_port_start=80` (Phase 1 D) and `cap_add: [NET_BIND_SERVICE]` (already in Compose).
 * **Reload Caddy after edits:**
   ```bash
   docker exec caddy caddy reload --config /etc/caddy/Caddyfile
@@ -348,8 +396,19 @@ docker cp caddy:/data/caddy/pki/authorities/local/root.crt ~/homelab/files_root/
 
 ### 2. Immich (`https://immich.homeserver.tailscale` or `http://immich.homeserver.local`)
 
-* **Machine Learning Endpoint:** Set **Administration > Settings > Machine Learning Settings > URL** to `http://gcp-ml-proxy:3003`.
-* **Job Concurrency & Transcoding:** Set concurrency to **`1`** across all background queues (**Thumbnail Generation**, **Metadata Extraction**, **Smart Search**, **Facial Recognition**, **Video Transcoding**) under **Administration > Settings > Job Settings** to avoid Core 2 Duo / USB 2.0 I/O contention.
+* **Import checked-in admin settings:** After the stack is up, open **Administration > Settings**, use **Export/Import** (or equivalent) to apply [`immich/immich-config.json`](immich/immich-config.json). That file is the source of truth for this host and currently encodes:
+  * **ML URL:** `http://gcp_ml_proxy:3003` (container DNS on `homelab_default` — **not** `172.17.0.1:3003`)
+  * **FFmpeg / video:** `transcode: disabled`, `accel: disabled`
+  * **Job concurrency:** `1` for library / sidecar / migration / metadata / thumbnails / smart search / faces / OCR / video conversion (leave lightweight queues such as notifications at their exported values unless the box is overloaded)
+* **Verify ML** after import:
+  ```bash
+  docker exec immich_server curl -sS -w '\nHTTP %{http_code}\n' http://gcp_ml_proxy:3003/ping
+  ```
+* **Re-export after UI tweaks** so the repo stays current:
+  ```bash
+  # Download from Immich Admin → Settings → Export, then:
+  #   mv ~/Downloads/immich-config.json ~/homelab/immich/immich-config.json
+  ```
 * **iOS Mobile App Routing & Sync Recovery:**
   * Enable **Automatic URL Switching** (`http://immich.homeserver.local` on home Wi-Fi, `https://immich.homeserver.tailscale` externally) and confirm iOS **Local Network** permission is granted for Immich.
   * If mobile sync stalls (`Sync failed` / `NSURLErrorDomain -1001`): open **Profile > App Settings > Reset SQLite Database**, force-close the app, reopen, re-select backup albums, and run initial catch-up sync in the foreground.
