@@ -1,6 +1,6 @@
 # Homeserver — Zero-to-Production Homelab Runbook
 
-Complete end-to-end architecture and rebuild runbook for a headless **Debian 13 (Trixie)** server running on a **Dell Latitude E6400** (Core 2 Duo, 3 GB RAM) with an external **WD Elements** HDD (`ext4`, label `Elements`, mounted at `/mnt/wd_photos` — often via a **CALANDIS ExpressCard → USB 3.0** adapter on top of the laptop’s native USB 2.0), **Rootless Docker**, **Tailscale Split DNS**, **Caddy** reverse proxy (`./files_root` → `/srv/files`), **Immich** (library on the WD drive; private **Google Cloud Run** ML via Compose sidecar `gcp_ml_proxy`), and **Home Assistant** system monitoring.
+Complete end-to-end architecture and rebuild runbook for a headless **Debian 13 (Trixie)** server running on a **Dell Latitude E6400** (Core 2 Duo, 8 GB RAM) with an external **WD Elements** HDD (`ext4`, label `Elements`, mounted at `/mnt/wd_photos` — often via a **CALANDIS ExpressCard → USB 3.0** adapter on top of the laptop’s native USB 2.0), **Rootless Docker**, **Tailscale Split DNS**, **Caddy** reverse proxy (`./files_root` → `/srv/files`), **Immich** (library on the WD drive; private **Google Cloud Run** ML via Compose sidecar `gcp_ml_proxy`), **Home Assistant** system monitoring, and **Hermes Agent** (Nous Research; OpenRouter + WhatsApp; Compose service `hermes` with state bind-mounted from `~/.hermes/`).
 
 ---
 
@@ -29,7 +29,7 @@ This repository tracks all infrastructure-as-code, reverse-proxy rules, custom M
             └── azan_fajr.mp3                  # Fajr Azan audio for Google Cast playback
 ```
 
-*(Note: `~/homelab/.env`, `~/homelab/gcp-ml-proxy/key.json`, `~/homelab/homeassistant/config/secrets.yaml`, live databases, and ephemeral `*.txt` metric files are intentionally excluded from Git.)*
+*(Note: `~/homelab/.env`, `~/homelab/gcp-ml-proxy/key.json`, `~/homelab/homeassistant/config/secrets.yaml`, live databases, ephemeral `*.txt` metric files, and Hermes state under `~/.hermes/` are intentionally excluded from Git.)*
 
 ---
 
@@ -57,7 +57,7 @@ This repository tracks all infrastructure-as-code, reverse-proxy rules, custom M
 
 ---
 
-## Phase 1: System Hardening, Headless Laptop, Static IP & Memory Tuning (3 GB RAM)
+## Phase 1: System Hardening, Headless Laptop, Static IP & Memory Tuning (8 GB RAM)
 
 ### A. Hostname, Local mDNS (`.local`) & Essential Tools
 
@@ -173,7 +173,7 @@ Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a
 
    [Service]
    Type=simple
-   ExecStart=/bin/sh -c '/usr/bin/avahi-publish -a -R files.homeserver.local 192.168.88.200 & /usr/bin/avahi-publish -a -R immich.homeserver.local 192.168.88.200 & exec /usr/bin/avahi-publish -a -R homeassist.homeserver.local 192.168.88.200'
+   ExecStart=/bin/sh -c '/usr/bin/avahi-publish -a -R files.homeserver.local 192.168.88.200 & /usr/bin/avahi-publish -a -R immich.homeserver.local 192.168.88.200 & /usr/bin/avahi-publish -a -R homeassist.homeserver.local 192.168.88.200 & exec /usr/bin/avahi-publish -a -R hermes.homeserver.local 192.168.88.200'
    Restart=always
    RestartSec=5
 
@@ -188,7 +188,7 @@ Google Home speakers bypass local mDNS (`.local`) and Tailscale DNS, requiring a
    ```bash
    sudo reboot
    # After reconnecting via ssh keensam04@192.168.88.200:
-   ip -br a && ping -c 2 deb.debian.org && avahi-resolve -n files.homeserver.local immich.homeserver.local homeassist.homeserver.local
+   ip -br a && ping -c 2 deb.debian.org && avahi-resolve -n files.homeserver.local immich.homeserver.local homeassist.homeserver.local hermes.homeserver.local
    ```
 
 ### F. External WD Elements Drive Auto-Mount & Unified File Root
@@ -323,16 +323,29 @@ chmod 600 gcp-ml-proxy/key.json
 
 Checked-in stack sources (do not paste large copies into this runbook — edit the files):
 
-* [`docker-compose.yml`](docker-compose.yml) — HA, Immich, Valkey, Postgres, Caddy, `gcp-ml-proxy`
+* [`docker-compose.yml`](docker-compose.yml) — HA, Immich, Valkey, Postgres, Caddy, `gcp-ml-proxy`, `hermes` (per-service `mem_limit` values sized for 8 GB; see table below)
 * [`Caddyfile`](Caddyfile) — Tailscale HTTPS + LAN HTTP; root `/srv/files` ← `./files_root`
 * [`immich/immich-config.json`](immich/immich-config.json) — exported Immich admin settings for rebuilds
 * [`gcp-ml-proxy/proxy.py`](gcp-ml-proxy/proxy.py) — Cloud Run IAM proxy
 * [`backup_to_wd.sh`](backup_to_wd.sh), [`homeassistant/collect_metrics.sh`](homeassistant/collect_metrics.sh), [`homeassistant/config/configuration.yaml`](homeassistant/config/configuration.yaml)
 
+**Container memory limits** (`mem_limit` in `docker-compose.yml`, sized for 8 GB RAM):
+
+| Service | Limit | Notes |
+| --- | --- | --- |
+| `homeassistant` | 1500m | |
+| `immich-server` | 1500m | ML offloaded to Cloud Run |
+| `database` (Postgres) | 768m | `shm_size: 256mb` |
+| `redis` (Valkey) | 128m | |
+| `caddy` | 64m | |
+| `gcp-ml-proxy` | 128m | |
+| `hermes` | 1024m | Single gateway process (all profiles) |
+
 ### B. Caddy Reverse Proxy & Streaming Timeouts (`Caddyfile`)
 
-* Enforces **HTTPS-only** (`tls internal`) on Tailscale (`https://immich.homeserver.tailscale`, `https://homeassist.homeserver.tailscale`, `https://files.homeserver.tailscale`) with permanent HTTP-to-HTTPS redirects.
-* Serves LAN endpoints over **HTTP** (`http://immich.homeserver.local`, `http://homeassist.homeserver.local`, `http://files.homeserver.local`, `http://192.168.88.200`).
+* Enforces **HTTPS-only** (`tls internal`) on Tailscale (`https://immich.homeserver.tailscale`, `https://homeassist.homeserver.tailscale`, `https://files.homeserver.tailscale`, `https://hermes.homeserver.tailscale`) with permanent HTTP-to-HTTPS redirects.
+* Serves LAN endpoints over **HTTP** (`http://immich.homeserver.local`, `http://homeassist.homeserver.local`, `http://files.homeserver.local`, `http://hermes.homeserver.local`, `http://192.168.88.200`).
+* Hermes Webapp is reverse-proxied to host `127.0.0.1:9120` (gateway listener). See Phase 5 §3 for `webapp.public_url` / Host-header limits.
 * File browser root is **`/srv/files`** (Compose bind of `./files_root`), so `http://files.homeserver.local/wd_drive/` is the WD bind mount and `.../certs/caddy-root.crt` is the internal CA.
 * Configures `flush_interval -1` and `600s` read/write/header timeouts on Immich reverse proxy blocks so large uploads to `/mnt/wd_photos` and `/api/sync/stream` SSE never hit Caddy’s default 60s cutoff (`504`/`502` or `NSURLErrorDomain -1001`).
 * Rootless Caddy needs `net.ipv4.ip_unprivileged_port_start=80` (Phase 1 D) and `cap_add: [NET_BIND_SERVICE]` (already in Compose).
@@ -412,3 +425,104 @@ docker cp caddy:/data/caddy/pki/authorities/local/root.crt ~/homelab/files_root/
 * **iOS Mobile App Routing & Sync Recovery:**
   * Enable **Automatic URL Switching** (`http://immich.homeserver.local` on home Wi-Fi, `https://immich.homeserver.tailscale` externally) and confirm iOS **Local Network** permission is granted for Immich.
   * If mobile sync stalls (`Sync failed` / `NSURLErrorDomain -1001`): open **Profile > App Settings > Reset SQLite Database**, force-close the app, reopen, re-select backup albums, and run initial catch-up sync in the foreground.
+
+### 3. Hermes Agent (`http://hermes.homeserver.local`)
+
+Hermes runs as the Compose service `hermes` (`nousresearch/hermes-agent:latest`, `network_mode: host`, `command: ["gateway", "run"]`, `mem_limit: 1024m`). State is bind-mounted from the host: `/home/keensam04/.hermes` ↔ `/opt/data` in the container. Secrets live in `~/.hermes/.env`, non-secret settings in `~/.hermes/config.yaml`. Do **not** commit that directory. Inference is remote via **OpenRouter**; WhatsApp is the messaging front end. The Webapp is served by the gateway on `127.0.0.1:9120` and proxied by Caddy.
+
+**Rootless Docker ownership:** the image `chown`s `/opt/data` to its internal `hermes` user (uid 10000), which maps to a host subuid (e.g. `109999`), while container root maps to `keensam04`. Do **not** set `HERMES_UID` / `HERMES_GID` in Compose or `.env` — under rootless Docker they map to the wrong host uid and cause `PermissionError` on `/opt/data/*`. Host access to those files needs `sudo` or `docker exec`. If permissions drift:
+
+```bash
+docker exec hermes chown -R 10000:10000 /opt/data
+docker restart hermes
+```
+
+#### A. Deploy & CLI alias
+
+```bash
+mkdir -p ~/.hermes
+cd ~/homelab && docker compose up -d hermes
+
+# Run the CLI inside the container (no host install). Add to ~/.bashrc:
+alias hermes='docker exec -it hermes hermes'
+
+hermes doctor
+hermes config set terminal.backend local   # no Docker-in-Docker inside the container
+```
+
+Scripts/cron should use `docker exec hermes hermes …` (no `-it`).
+
+#### B. OpenRouter
+
+```bash
+hermes setup                                   # use own API key → OpenRouter
+# or:
+hermes config set OPENROUTER_API_KEY sk-or-YOUR_KEY
+hermes model                                   # OpenRouter + a model with ≥64K context
+```
+
+#### C. WhatsApp gateway
+
+```bash
+hermes whatsapp
+# or: hermes gateway setup → WhatsApp
+```
+
+* Pair via QR (**WhatsApp → Linked Devices**). Prefer a dedicated bot number; self-chat is fine for testing.
+* **Allowed users:** phone numbers with country code, no `+` / spaces (e.g. `919876543210`).
+* **Home chat ID (cron delivery):** leave blank during wizard, then in the WhatsApp chat with Hermes send `/sethome` (or `/whoami` for the exact ID, usually `9198…@s.whatsapp.net`).
+* The WhatsApp session is stored under `~/.hermes` (never commit it).
+
+#### D. Always-on (boot)
+
+No Hermes systemd unit is needed. `restart: unless-stopped` plus rootless Docker (`systemctl --user is-enabled docker.service`, `Linger=yes`; Phase 2 A) starts the container at boot.
+
+```bash
+docker ps --filter name=hermes
+docker logs --tail 50 hermes
+```
+
+#### E. Webapp behind Caddy
+
+1. **mDNS:** ensure `avahi-files-alias` publishes `hermes.homeserver.local` → `192.168.88.200` (Phase 1 E; restart the unit after editing).
+2. **Caddy:** the checked-in [`Caddyfile`](Caddyfile) already proxies `http://hermes.homeserver.local` and `https://hermes.homeserver.tailscale` to `127.0.0.1:9120`; reload after edits:
+   ```bash
+   docker exec caddy caddy reload --config /etc/caddy/Caddyfile
+   ```
+3. **Auth + public URL** (required once the Webapp is reachable beyond loopback):
+   ```bash
+   hermes webapp password --username admin   # hash stored under dashboard.basic_auth in config.yaml
+   hermes config set webapp.enabled true
+   hermes config set webapp.host 127.0.0.1
+   hermes config set webapp.port 9120
+   # Canonical browser origin (Host/Origin allowlist). Currently LAN-only:
+   hermes config set webapp.public_url http://hermes.homeserver.local
+   docker restart hermes
+   hermes webapp --status
+   ```
+4. Open **`http://hermes.homeserver.local`** and sign in with the username/password from step 3.
+
+**Host header / dual URLs:** Hermes trusts only the hostname in `webapp.public_url` (plus loopback). Visiting a different name (e.g. `https://hermes.homeserver.tailscale` while `public_url` is `.local`) returns `Invalid Host header`. Multi-host aliases (`dashboard.extra_public_urls` / `trusted_hosts`) are **not** in released Hermes yet — pick one canonical URL. When switching later:
+
+```bash
+hermes config set webapp.public_url https://hermes.homeserver.tailscale
+docker restart hermes
+```
+
+Plain LAN HTTP disables some browser “secure context” APIs; Tailscale HTTPS is better long-term once you flip `public_url`.
+
+#### F. Skills (optional prune)
+
+Many builtins ship enabled (`hermes skills list --enabled-only`). On this headless box, disable GUI/heavy creatives you will not use (`computer-use`, `manim-video`, `claude-code`, `codex`, etc.) via `hermes skills config` to keep prompts smaller.
+
+#### G. Day-2
+
+```bash
+cd ~/homelab && docker compose pull hermes && docker compose up -d hermes   # update
+hermes doctor
+hermes gateway status
+hermes webapp --status
+```
+
+* **Stale "previous update did not restart gateways" warning** (left over from a host install): remove `/opt/data/fleet_restart_pending` and `/opt/data/logs/update_receipts` via `docker exec hermes rm -rf …`, then restart.
+* **Backups:** `~/.hermes/` holds `.env`, `config.yaml`, `SOUL.md`, `memories/` (`MEMORY.md`, `USER.md`), sessions and the WhatsApp session. Keep it in an encrypted backup outside git. Only non-secret files (`SOUL.md`, sanitized `config.yaml`, custom skills) are candidates for the repo.
