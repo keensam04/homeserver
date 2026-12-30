@@ -9,7 +9,7 @@ services:
       - /mnt/wd_photos:/mnt/wd_photos:ro
     restart: unless-stopped
     network_mode: host
-    mem_limit: 1200m
+    mem_limit: 1500m
 
   immich-server:
     container_name: immich_server
@@ -27,13 +27,13 @@ services:
       - redis
       - database
     restart: unless-stopped
-    mem_limit: 900m
+    mem_limit: 1500m
 
   redis:
     container_name: immich_redis
     image: docker.io/valkey/valkey:9-alpine
     restart: unless-stopped
-    mem_limit: 100m
+    mem_limit: 128m
 
   database:
     container_name: immich_postgres
@@ -45,9 +45,9 @@ services:
       POSTGRES_INITDB_ARGS: '--data-checksums'
     volumes:
       - ${DB_DATA_LOCATION}:/var/lib/postgresql/data
-    shm_size: 128mb
+    shm_size: 256mb
     restart: unless-stopped
-    mem_limit: 450m
+    mem_limit: 768m
 
   caddy:
     container_name: caddy
@@ -74,3 +74,16 @@ services:
       - ./gcp-ml-proxy:/app:ro
     command: >
       sh -c "pip install --no-cache-dir -q google-auth requests && python /app/proxy.py"
+    mem_limit: 128m
+
+  hermes:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes
+    restart: unless-stopped
+    network_mode: host
+    command: ["gateway", "run"]
+    environment:
+      - TZ=${TZ:-Asia/Kolkata}
+    volumes:
+      - /home/keensam04/.hermes:/opt/data
+    mem_limit: 1024m

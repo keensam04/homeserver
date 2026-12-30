@@ -1,7 +1,7 @@
 # ==========================================
 # Tailscale VPN (100.115.171.93) — HTTPS ONLY
 # ==========================================
-http://immich.homeserver.tailscale, http://homeassist.homeserver.tailscale, http://files.homeserver.tailscale {
+http://immich.homeserver.tailscale, http://homeassist.homeserver.tailscale, http://files.homeserver.tailscale, http://hermes.homeserver.tailscale {
     bind 100.115.171.93
     redir https://{host}{uri} permanent
 }
@@ -32,6 +32,12 @@ https://files.homeserver.tailscale {
     file_server browse
 }
 
+https://hermes.homeserver.tailscale {
+    bind 100.115.171.93
+    tls internal
+    reverse_proxy 127.0.0.1:9120
+}
+
 # ==========================================
 # Local Network (192.168.88.200) — HTTP ONLY
 # ==========================================
@@ -57,3 +63,9 @@ http://homeassist.homeserver.local {
     bind 192.168.88.200
     reverse_proxy 127.0.0.1:8123
 }
+
+http://hermes.homeserver.local {
+    bind 192.168.88.200
+    reverse_proxy 127.0.0.1:9120
+}
+
