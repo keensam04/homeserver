@@ -76,6 +76,21 @@ services:
       sh -c "pip install --no-cache-dir -q google-auth requests && python /app/proxy.py"
     mem_limit: 128m
 
+  llm-guard-proxy:
+    build: ./llm-guard-proxy
+    container_name: llm_guard_proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4000:4000"
+    environment:
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      LLM_PROXY_API_KEY: ${LLM_PROXY_API_KEY}
+      ENFORCE_ZDR: "true"
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 128m
+
   hermes:
     image: nousresearch/hermes-agent:latest
     container_name: hermes
@@ -86,4 +101,6 @@ services:
       - TZ=${TZ:-Asia/Kolkata}
     volumes:
       - /home/keensam04/.hermes:/opt/data
+    depends_on:
+      - llm-guard-proxy
     mem_limit: 1024m
