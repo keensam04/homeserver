@@ -11,7 +11,7 @@ This repository tracks all infrastructure-as-code, reverse-proxy rules, custom M
 ```text
 ~/homelab/
 ├── README.md                                  # This operational & rebuild runbook
-├── docker-compose.yml                         # Master stack (Home Assistant, Immich, Valkey, Postgres, Caddy, gcp-ml-proxy)
+├── docker-compose.yml                         # Master stack (Home Assistant, Immich, Valkey, Postgres, Caddy, gcp-ml-proxy, llm-guard-proxy, hermes)
 ├── Caddyfile                                  # Reverse proxy routes (HTTPS on Tailscale, HTTP on LAN) + 600s streaming timeouts
 ├── .env.example                               # Sanitized environment variable template (copy to .env)
 ├── .gitignore                                 # Excludes .env, key.json, secrets.yaml, DBs, runtime volumes & .txt metrics
@@ -20,6 +20,8 @@ This repository tracks all infrastructure-as-code, reverse-proxy rules, custom M
 │   └── immich-config.json                     # Exported Immich admin settings (ML URL, jobs, ffmpeg, etc.)
 ├── gcp-ml-proxy/
 │   └── proxy.py                               # Lightweight OIDC token-injecting proxy for private Cloud Run ML
+├── hermes/
+│   └── SOUL.md                                # Hermes persona (Chief of Staff + critic); mounted read-only into the container
 ├── llm-guard-proxy/
 │   ├── Dockerfile                             # python:3.12-slim non-root container (~24 MiB RAM, read-only FS)
 │   ├── masker.py                              # Reversible PII/gov-ID/secret masking core + SSE stream unmasker
@@ -547,11 +549,28 @@ docker restart hermes
 
 Plain LAN HTTP disables some browser “secure context” APIs; Tailscale HTTPS is better long-term once you flip `public_url`.
 
-#### F. Skills (optional prune)
+#### F. Persona (`SOUL.md`, repo-managed and read-only)
+
+[`hermes/SOUL.md`](hermes/SOUL.md) is the agent's persona and standing rules (Chief of Staff and primary counsel, critic stance, boundaries). It is tracked in this repo and bind-mounted **read-only** over the live file, so Hermes can read it but cannot rewrite it:
+
+```yaml
+# docker-compose.yml → hermes → volumes
+- ./hermes/SOUL.md:/opt/data/SOUL.md:ro
+```
+
+* **Edit:** change `~/homelab/hermes/SOUL.md` on the host, review, commit, then `docker restart hermes` and send `/new` in WhatsApp/Webapp (running sessions keep the old prompt). Keep the file at mode `644` so the container user (uid 10000) can read it.
+* **Verify the lock:** `docker exec hermes sh -c 'echo x >> /opt/data/SOUL.md'` must fail with `Read-only file system`.
+* **Size budget:** the file is injected into every prompt; keep it under 500 words (`wc -w hermes/SOUL.md`).
+* **First-time install:** `/opt/data/SOUL.md` must already exist before the mount (it does after the first container start), because Docker cannot create a mount target inside the subuid-owned `~/.hermes`.
+* **Profiles:** this file is the *default* profile's persona only. Give other profiles their own `profiles/<name>/SOUL.md` instead of reusing it.
+* **`USER.md` is intentionally not mounted.** It lives in `~/.hermes/memories/` and Hermes updates it as it learns. This repo is public, so personal details must stay out of git. Audit it periodically (`docker exec hermes cat /opt/data/memories/USER.md`) for stale entries, secrets, or injected instructions.
+* **Runtime enforcement still matters:** prompt rules are not security controls. Keep a dedicated OpenRouter key with a hard credit limit and restrict the WhatsApp allowlist to your own number.
+
+#### G. Skills (optional prune)
 
 Many builtins ship enabled (`hermes skills list --enabled-only`). On this headless box, disable GUI/heavy creatives you will not use (`computer-use`, `manim-video`, `claude-code`, `codex`, etc.) via `hermes skills config` to keep prompts smaller.
 
-#### G. Day-2
+#### H. Day-2
 
 ```bash
 cd ~/homelab && docker compose pull hermes && docker compose up -d hermes   # update

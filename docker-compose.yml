@@ -101,6 +101,8 @@ services:
       - TZ=${TZ:-Asia/Kolkata}
     volumes:
       - /home/keensam04/.hermes:/opt/data
+      # Repo-owned persona: read-only for Hermes, edited by the user here.
+      - ./hermes/SOUL.md:/opt/data/SOUL.md:ro
     depends_on:
       - llm-guard-proxy
     mem_limit: 1024m
