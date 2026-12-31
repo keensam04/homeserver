@@ -1,6 +1,6 @@
 # Homeserver — Zero-to-Production Homelab Runbook
 
-Complete end-to-end architecture and rebuild runbook for a headless **Debian 13 (Trixie)** server running on a **Dell Latitude E6400** (Core 2 Duo, 8 GB RAM) with an external **WD Elements** HDD (`ext4`, label `Elements`, mounted at `/mnt/wd_photos` — often via a **CALANDIS ExpressCard → USB 3.0** adapter on top of the laptop’s native USB 2.0), **Rootless Docker**, **Tailscale Split DNS**, **Caddy** reverse proxy (`./files_root` → `/srv/files`), **Immich** (library on the WD drive; private **Google Cloud Run** ML via Compose sidecar `gcp_ml_proxy`), **Home Assistant** system monitoring, and **Hermes Agent** (Nous Research; OpenRouter + WhatsApp; Compose service `hermes` with state bind-mounted from `~/.hermes/`).
+Complete end-to-end architecture and rebuild runbook for a headless **Debian 13 (Trixie)** server running on a **Dell Latitude E6400** (Core 2 Duo, 8 GB RAM) with an external **WD Elements** HDD (`ext4`, label `Elements`, mounted at `/mnt/wd_photos` — often via a **CALANDIS ExpressCard → USB 3.0** adapter on top of the laptop’s native USB 2.0), **Rootless Docker**, **Tailscale Split DNS**, **Caddy** reverse proxy (`./files_root` → `/srv/files`), **Immich** (library on the WD drive; private **Google Cloud Run** ML via Compose sidecar `gcp_ml_proxy`), **Home Assistant** system monitoring, **LLM Guard Proxy** (`llm-guard-proxy`: local reversible PII/secret masking + OpenRouter Verified ZDR), and **Hermes Agent** (Nous Research; OpenRouter via `llm-guard-proxy` + WhatsApp; Compose service `hermes` with state bind-mounted from `~/.hermes/`).
 
 ---
 
@@ -20,6 +20,13 @@ This repository tracks all infrastructure-as-code, reverse-proxy rules, custom M
 │   └── immich-config.json                     # Exported Immich admin settings (ML URL, jobs, ffmpeg, etc.)
 ├── gcp-ml-proxy/
 │   └── proxy.py                               # Lightweight OIDC token-injecting proxy for private Cloud Run ML
+├── llm-guard-proxy/
+│   ├── Dockerfile                             # python:3.12-slim non-root container (~24 MiB RAM, read-only FS)
+│   ├── masker.py                              # Reversible PII/gov-ID/secret masking core + SSE stream unmasker
+│   ├── proxy.py                               # Local OpenAI-compatible proxy -> OpenRouter (enforces ZDR, zero-PII logs)
+│   ├── zdr_catalog.py                         # Narrows /v1/models to live ZDR, tool-capable models
+│   ├── test_masker.py                         # Unit tests for masking, checksums, tool_calls, and SSE chunking
+│   └── test_zdr_catalog.py                    # Unit tests for the ZDR model-list filter
 └── homeassistant/
     ├── collect_metrics.sh                     # 1-minute host collector (CPU temp, battery %, AC status, time remaining)
     └── config/
@@ -323,10 +330,11 @@ chmod 600 gcp-ml-proxy/key.json
 
 Checked-in stack sources (do not paste large copies into this runbook — edit the files):
 
-* [`docker-compose.yml`](docker-compose.yml) — HA, Immich, Valkey, Postgres, Caddy, `gcp-ml-proxy`, `hermes` (per-service `mem_limit` values sized for 8 GB; see table below)
+* [`docker-compose.yml`](docker-compose.yml) — HA, Immich, Valkey, Postgres, Caddy, `gcp-ml-proxy`, `llm-guard-proxy`, `hermes` (per-service `mem_limit` values sized for 8 GB; see table below)
 * [`Caddyfile`](Caddyfile) — Tailscale HTTPS + LAN HTTP; root `/srv/files` ← `./files_root`
 * [`immich/immich-config.json`](immich/immich-config.json) — exported Immich admin settings for rebuilds
 * [`gcp-ml-proxy/proxy.py`](gcp-ml-proxy/proxy.py) — Cloud Run IAM proxy
+* [`llm-guard-proxy/`](llm-guard-proxy/) — local reversible PII/secret masking proxy (`127.0.0.1:4000`) for Hermes → OpenRouter
 * [`backup_to_wd.sh`](backup_to_wd.sh), [`homeassistant/collect_metrics.sh`](homeassistant/collect_metrics.sh), [`homeassistant/config/configuration.yaml`](homeassistant/config/configuration.yaml)
 
 **Container memory limits** (`mem_limit` in `docker-compose.yml`, sized for 8 GB RAM):
@@ -339,6 +347,7 @@ Checked-in stack sources (do not paste large copies into this runbook — edit t
 | `redis` (Valkey) | 128m | |
 | `caddy` | 64m | |
 | `gcp-ml-proxy` | 128m | |
+| `llm-guard-proxy` | 128m | ~24 MiB idle; reversible PII masking + ZDR |
 | `hermes` | 1024m | Single gateway process (all profiles) |
 
 ### B. Caddy Reverse Proxy & Streaming Timeouts (`Caddyfile`)
@@ -452,13 +461,40 @@ hermes config set terminal.backend local   # no Docker-in-Docker inside the cont
 
 Scripts/cron should use `docker exec hermes hermes …` (no `-it`).
 
-#### B. OpenRouter
+#### B. OpenRouter + LLM Guard Proxy (`llm-guard-proxy`)
+
+All Hermes LLM calls route through the local Compose sidecar `llm-guard-proxy` (`http://127.0.0.1:4000/v1`, `read_only: true`, non-root, ~24 MiB RAM), which holds the real `OPENROUTER_API_KEY`, enforces OpenRouter `provider: {data_collection: "deny", zdr: true}`, logs only entity counts (never prompts/PII), and performs **reversible masking** before forwarding to OpenRouter and unmasking in JSON replies, SSE streams, and `tool_calls`:
+
+* **Partial masking:** public email domains preserved (`<EMAIL_…>@gmail.com`), private domains masked fully; UPI handles preserved; phone numbers & WhatsApp JIDs preserve country code (`+91 <PHONE_…>`, `91<PHONE_…>@s.whatsapp.net`).
+* **Government IDs & cards:** Aadhaar/VID (Verhoeff checksum), cards (Luhn), IBAN (mod-97), GSTIN, PAN, TAN, DL, US SSN, UK NINO, Indian vehicle reg, plus context-gated passport, voter ID, UAN, ABHA, and bank accounts.
+* **Secrets & passwords:** PEM/base64 private keys, known token prefixes (`sk-`, `sk-or-`, `ghp_`, `AKIA`, `xox*-`, `AIza`, JWTs), URL credentials, Bearer tokens, and labelled passwords/OTPs/PINs.
+
+**OpenRouter account settings:** in [Privacy Settings](https://openrouter.ai/settings/privacy), select **All models, Verified ZDR only**, turn **OFF** all three **Safety Retention exceptions**, keep data-training/discount toggles **OFF**, and confirm **Input & Output Logging** is **OFF** in Observability.
+
+**Dynamic ZDR-only model picker:** the proxy answers `GET /v1/models` itself. It fetches OpenRouter's `/endpoints/zdr` and `/models` with the real key (authenticated calls already honour the account's **Verified ZDR only** policy), keeps models with a non-Safety-Retention endpoint that supports `tools`, and caches the result for 15 minutes (`ZDR_CATALOG_TTL`). It fails closed: with no cached list and OpenRouter unreachable it returns `502`, never the unfiltered catalog. Hermes reaches it as the custom provider `guard` with `discover_models: true`, so `/model` always reflects OpenRouter's live ZDR list. The built-in `openrouter` and `nous` picker rows are hidden so nothing can bypass the proxy.
 
 ```bash
-hermes setup                                   # use own API key → OpenRouter
-# or:
-hermes config set OPENROUTER_API_KEY sk-or-YOUR_KEY
-hermes model                                   # OpenRouter + a model with ≥64K context
+# 1. Put OPENROUTER_API_KEY and a generated LLM_PROXY_API_KEY in ~/homelab/.env, then start the proxy:
+cd ~/homelab && docker compose up -d --build llm-guard-proxy
+curl -sf http://127.0.0.1:4000/health
+
+# 2. Point Hermes at the local proxy as custom provider "guard" (Hermes never holds the real OpenRouter key):
+hermes config set OPENROUTER_API_KEY "<LLM_PROXY_API_KEY from ~/homelab/.env>"
+hermes config set providers.guard.name "LLM Guard (ZDR)"
+hermes config set providers.guard.api http://127.0.0.1:4000/v1
+hermes config set providers.guard.key_env OPENROUTER_API_KEY
+hermes config set providers.guard.transport chat_completions
+hermes config set providers.guard.discover_models true
+hermes config set providers.guard.default_model deepseek/deepseek-v4.1-flash-1214
+hermes config set model.provider custom:guard
+hermes config set model.base_url http://127.0.0.1:4000/v1
+hermes config set model.default deepseek/deepseek-v4.1-flash-1214
+hermes config set model_catalog.excluded_providers "[openrouter, nous]"
+docker restart hermes
+hermes model --refresh   # wipe the picker's disk cache after model-list changes
+
+# 3. Run proxy unit tests (optional, after edits):
+python3 -m unittest discover -s ~/homelab/llm-guard-proxy -p "test_*.py" -v
 ```
 
 #### C. WhatsApp gateway

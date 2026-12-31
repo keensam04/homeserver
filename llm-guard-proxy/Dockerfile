@@ -7,7 +7,7 @@ RUN pip install --no-cache-dir \
 
 RUN useradd -m -u 1001 guard
 WORKDIR /app
-COPY --chown=1001:1001 masker.py proxy.py /app/
+COPY --chown=1001:1001 masker.py zdr_catalog.py proxy.py /app/
 
 USER 1001
 EXPOSE 4000

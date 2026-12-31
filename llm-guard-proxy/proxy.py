@@ -7,6 +7,7 @@ ZDR routing enforced, and restores placeholders in both JSON and SSE streams.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from masker import MaskSession, StreamUnmasker
+from zdr_catalog import filter_model_list, zdr_tool_model_ids
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("llm-guard-proxy")
@@ -29,6 +31,7 @@ UPSTREAM_API_KEY = os.environ["OPENROUTER_API_KEY"]
 PROXY_API_KEY = os.environ["LLM_PROXY_API_KEY"]
 ENFORCE_ZDR = os.environ.get("ENFORCE_ZDR", "true").lower() in ("1", "true", "yes")
 REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "300"))
+ZDR_CATALOG_TTL = float(os.environ.get("ZDR_CATALOG_TTL", "900"))
 
 _HOP_BY_HOP = frozenset({
     "host", "content-length", "transfer-encoding", "connection",
@@ -36,6 +39,7 @@ _HOP_BY_HOP = frozenset({
 })
 
 _client: httpx.AsyncClient | None = None
+_models_cache: tuple[float, dict[str, Any]] | None = None
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -205,6 +209,45 @@ async def chat_completions(request: Request) -> Response:
     )
 
 
+async def _fetch_zdr_model_list() -> dict[str, Any]:
+    # Authenticated calls return only what the account's privacy settings
+    # allow (e.g. "Verified ZDR only"), which the public ZDR list cannot express.
+    client = _get_client()
+    headers = {"authorization": f"Bearer {UPSTREAM_API_KEY}"}
+    endpoints_resp, models_resp = await asyncio.gather(
+        client.get(f"{UPSTREAM_BASE}/endpoints/zdr", headers=headers),
+        client.get(f"{UPSTREAM_BASE}/models", headers=headers),
+    )
+    endpoints_resp.raise_for_status()
+    models_resp.raise_for_status()
+    allowed = zdr_tool_model_ids(endpoints_resp.json()["data"])
+    return filter_model_list(models_resp.json(), allowed)
+
+
+async def list_models(request: Request) -> Response:
+    """Serve OpenRouter's model list narrowed to live ZDR, tool-capable models.
+
+    Fails closed: if OpenRouter cannot be reached and nothing is cached, return
+    an error rather than the unfiltered list.
+    """
+    if not _authorized(request):
+        return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
+    global _models_cache
+    now = time.monotonic()
+    if _models_cache is None or now - _models_cache[0] > ZDR_CATALOG_TTL:
+        try:
+            _models_cache = (now, await _fetch_zdr_model_list())
+            log.info("GET /v1/models refreshed zdr_models=%d", len(_models_cache[1]["data"]))
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            if _models_cache is None:
+                log.warning("GET /v1/models refresh failed, no cache: %s", type(exc).__name__)
+                return JSONResponse(
+                    {"error": {"message": "ZDR model catalog unavailable"}}, status_code=502
+                )
+            log.warning("GET /v1/models refresh failed, serving stale: %s", type(exc).__name__)
+    return JSONResponse(_models_cache[1])
+
+
 async def passthrough(request: Request) -> Response:
     if not _authorized(request):
         return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
@@ -227,6 +270,7 @@ app = Starlette(
     routes=[
         Route("/health", health, methods=["GET"]),
         Route("/v1/chat/completions", chat_completions, methods=["POST"]),
+        Route("/v1/models", list_models, methods=["GET"]),
         Route("/v1/{path:path}", passthrough, methods=["GET", "POST", "PUT", "DELETE"]),
     ]
 )
